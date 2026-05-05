@@ -1263,4 +1263,35 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except Exception:  # noqa: BLE001
+        import traceback
+
+        tb = traceback.format_exc()
+
+        # Write crash log next to the exe (always works, even without a display)
+        log_path = Path(sys.executable).parent / "crash.log"
+        try:
+            log_path.write_text(tb, encoding="utf-8")
+        except Exception:
+            pass
+
+        # Try to show the error in a message box (Qt may or may not be alive)
+        try:
+            from PyQt6.QtWidgets import QMessageBox
+
+            _app = QApplication.instance() or QApplication(sys.argv)
+            QMessageBox.critical(None, "Flywerk — Fatal Error", tb)
+        except Exception:
+            # Last resort: a native Windows MessageBox via ctypes
+            try:
+                import ctypes
+
+                ctypes.windll.user32.MessageBoxW(
+                    0, tb, "Flywerk — Fatal Error", 0x10
+                )
+            except Exception:
+                pass
+
+        sys.exit(1)
