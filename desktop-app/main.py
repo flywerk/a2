@@ -426,80 +426,75 @@ class ClickerWorker(QThread):
 
 
 # ---------------------------------------------------------------------------
-# Channels worker — visual click approach:
-#   1. Countdown — user manually focuses the desired Chrome tab.
-#   2. Takes a screenshot and finds all blue link-coloured clusters on screen
-#      (the "MAX" links in the Ссылка column have a distinctive blue/teal colour).
-#   3. Ctrl+clicks each cluster centre top-to-bottom (Ctrl+Click opens in new tab).
+# Channels worker — Chrome DevTools Protocol (CDP) approach:
 #
-# No DevTools, no JS injection, no clipboard manipulation.
-# Requires: pyautogui, numpy (both bundled in the exe via PyInstaller).
+#   Chrome must be launched with --remote-debugging-port=9222.
+#   See README §2 for a ready-made shortcut command.
+#
+#   Flow:
+#     1. GET http://localhost:{port}/json          → list all open tabs
+#     2. Pick the tab whose URL contains "maxstat" (or the first page tab)
+#     3. WebSocket to that tab's debuggerUrl       → Runtime.evaluate JS
+#        to collect all <a>MAX</a> hrefs
+#     4. GET http://localhost:{port}/json/version  → browser WebSocket URL
+#     5. WebSocket to browser endpoint             → Target.createTarget
+#        for each URL (opens a real new tab, no pyautogui, no clipboard)
+#
+#   No pyautogui, no numpy, no clipboard, no keyboard simulation.
+#   Requires: websocket-client (bundled in the exe).
 # ---------------------------------------------------------------------------
 
+_CDP_PORT = 9222
 
-def _find_blue_clusters(img_array: "np.ndarray") -> list[tuple[int, int]]:  # type: ignore[name-defined]
-    """Return (x, y) screen centres of blue-link pixel clusters, top-to-bottom.
+_JS_GET_MAX_LINKS = (
+    "JSON.stringify("
+    "[...document.querySelectorAll('a')]"
+    ".filter(a => a.innerText.trim() === 'MAX' && a.href.startsWith('http'))"
+    ".map(a => a.href)"
+    ")"
+)
 
-    Detection logic:
-      - Blue channel significantly exceeds red channel  (B − R > 18)
-      - Medium brightness so we skip near-black backgrounds (B > 85)
-      - Not blown-out white (B < 238)
-      - Red channel not dominant (R < 210)  — removes red/orange UI elements
-    These thresholds cover standard blue (#4287f5, #1a73e8, #0066cc) and
-    teal (#128277, #1abc9c) hyperlink colours used by most sites.
-    """
-    import numpy as np  # noqa: PLC0415
 
-    r = img_array[:, :, 0].astype(np.int16)
-    g = img_array[:, :, 1].astype(np.int16)
-    b = img_array[:, :, 2].astype(np.int16)
+def _cdp_http(path: str, port: int = _CDP_PORT) -> object:
+    """Perform a GET request to Chrome's CDP HTTP endpoint; return parsed JSON."""
+    import urllib.request  # noqa: PLC0415
 
-    mask: np.ndarray = (
-        ((b - r) > 18)
-        & (b > 85)
-        & (b < 238)
-        & (r < 210)
-    )
+    url = f"http://127.0.0.1:{port}{path}"
+    try:
+        with urllib.request.urlopen(url, timeout=5) as resp:
+            return json.loads(resp.read().decode())
+    except OSError as exc:
+        raise RuntimeError(
+            f"Chrome не отвечает на порту {port}.\n"
+            f"Запусти Chrome с флагом: --remote-debugging-port={port}\n"
+            f"Техническая ошибка: {exc}"
+        ) from exc
 
-    ys, xs = np.where(mask)
-    if len(ys) == 0:
-        return []
 
-    # ── Cluster by Y: rows of text separated by gaps > 8 px ─────────────────
-    y_sorted = np.unique(ys)
-    row_gaps = np.where(np.diff(y_sorted) > 8)[0]
-    row_groups = np.split(y_sorted, row_gaps + 1)
+def _cdp_ws_call(ws_url: str, method: str, params: dict, timeout: float = 10.0) -> dict:
+    """Send one CDP command over a fresh WebSocket connection; return the result dict."""
+    import websocket  # noqa: PLC0415  (websocket-client package)
 
-    positions: list[tuple[int, int]] = []
-    for rg in row_groups:
-        y_min, y_max = int(rg[0]), int(rg[-1])
-        in_band = (ys >= y_min) & (ys <= y_max)
-        band_xs = xs[in_band]
-
-        # ── Within each row, cluster by X: gaps > 18 px separate words ──────
-        x_sorted = np.sort(band_xs)
-        x_gaps = np.where(np.diff(x_sorted) > 18)[0]
-        x_groups = np.split(x_sorted, x_gaps + 1)
-
-        for xg in x_groups:
-            # Require enough pixels to be a real word (≥ 8 px wide on screen)
-            if len(xg) < 8:
-                continue
-            cx = int(xg.mean())
-            cy = int((y_min + y_max) / 2)
-            positions.append((cx, cy))
-
-    # Sort top-to-bottom, left-to-right
-    positions.sort(key=lambda p: (p[1], p[0]))
-    return positions
+    ws = websocket.create_connection(ws_url, timeout=timeout)
+    try:
+        ws.send(json.dumps({"id": 1, "method": method, "params": params}))
+        # Drain messages until we get the reply for id=1
+        # (Chrome may send unsolicited events first)
+        while True:
+            raw = ws.recv()
+            msg = json.loads(raw)
+            if msg.get("id") == 1:
+                if "error" in msg:
+                    raise RuntimeError(f"CDP error: {msg['error']}")
+                return msg.get("result", {})
+    finally:
+        ws.close()
 
 
 class ChannelsWorker(QThread):
-    """Visual autoclicker: finds blue 'MAX' links on screen by colour analysis
-    and Ctrl+clicks each one to open it in a new Chrome tab.
-
-    The user opens the catalogue page in Chrome, starts the worker, and switches
-    to Chrome during the countdown.  No DevTools or JS injection required."""
+    """CDP-based worker: connects to Chrome on port 9222, reads MAX links from
+    the catalogue tab via JavaScript, then opens each URL in a new tab using
+    Chrome's Target.createTarget command.  No pyautogui required."""
 
     countdown = pyqtSignal(int)
     progress = pyqtSignal(int, int)
@@ -541,51 +536,97 @@ class ChannelsWorker(QThread):
             return
 
         try:
-            import numpy as np  # noqa: PLC0415
-            import pyautogui  # noqa: PLC0415
-        except Exception as exc:
-            self.failed.emit(f"Не удалось загрузить pyautogui/numpy: {exc}")
-            return
-
-        pyautogui.FAILSAFE = True
-        pyautogui.PAUSE = 0
-
-        # ── Step 1: Screenshot + detect blue link clusters ───────────────────
-        # Small pause so any last animation settles before we screenshot.
-        self._interruptible_sleep(200)
-        if self._stop:
-            return
-
-        screenshot = pyautogui.screenshot()
-        img_array = np.array(screenshot)
-
-        positions = _find_blue_clusters(img_array)
-
-        if not positions:
+            import websocket  # noqa: PLC0415  # check early for clear error
+        except ImportError:
             self.failed.emit(
-                "На экране не найдено синих ссылок.\n"
-                "Убедитесь, что страница каталога каналов видна на экране "
-                "и полностью загружена (столбец «Ссылка» со словом MAX)."
+                "Не найден модуль websocket-client.\n"
+                "Установи его: pip install websocket-client"
             )
             return
 
-        # Limit to requested count
-        positions = positions[: self.count]
-        total = len(positions)
-
-        # ── Step 2: Ctrl+click each link (opens in new tab) ──────────────────
-        pyautogui.keyDown("ctrl")
+        # ── Step 1: Get list of open Chrome tabs ─────────────────────────────
         try:
-            for idx, (x, y) in enumerate(positions):
-                if self._stop:
+            tabs: list = _cdp_http("/json")  # type: ignore[assignment]
+        except RuntimeError as exc:
+            self.failed.emit(str(exc))
+            return
+
+        # Prefer the tab whose URL contains "maxstat"; fall back to first page tab
+        page_tabs = [t for t in tabs if t.get("type") == "page"]
+        if not page_tabs:
+            self.failed.emit(
+                "В Chrome нет открытых вкладок.\n"
+                f"Убедись, что Chrome запущен с --remote-debugging-port={_CDP_PORT} "
+                "и открыта страница каталога."
+            )
+            return
+
+        target_tab = next(
+            (t for t in page_tabs if "maxstat" in t.get("url", "")),
+            page_tabs[0],
+        )
+        tab_ws_url: str = target_tab["webSocketDebuggerUrl"]
+
+        if self._stop:
+            return
+
+        # ── Step 2: Execute JS on the tab to collect MAX link URLs ───────────
+        try:
+            result = _cdp_ws_call(
+                tab_ws_url,
+                "Runtime.evaluate",
+                {"expression": _JS_GET_MAX_LINKS, "returnByValue": True},
+            )
+        except RuntimeError as exc:
+            self.failed.emit(f"Ошибка выполнения скрипта в Chrome: {exc}")
+            return
+
+        raw_value = result.get("result", {}).get("value", "[]")
+        try:
+            urls: list[str] = json.loads(raw_value or "[]")
+        except Exception:
+            urls = []
+
+        if not urls:
+            self.failed.emit(
+                "На вкладке не найдено ссылок MAX.\n"
+                "Убедись, что страница каталога каналов полностью загружена "
+                "(виден столбец «Ссылка» с надписями MAX)."
+            )
+            return
+
+        urls = urls[: self.count]
+        total = len(urls)
+
+        if self._stop:
+            return
+
+        # ── Step 3: Get browser-level WebSocket URL ───────────────────────────
+        try:
+            version_info: dict = _cdp_http("/json/version")  # type: ignore[assignment]
+            browser_ws_url: str = version_info["webSocketDebuggerUrl"]
+        except (RuntimeError, KeyError) as exc:
+            self.failed.emit(f"Не удалось получить browser WebSocket: {exc}")
+            return
+
+        # ── Step 4: Open each URL in a new Chrome tab ────────────────────────
+        for idx, url in enumerate(urls):
+            if self._stop:
+                break
+            try:
+                _cdp_ws_call(
+                    browser_ws_url,
+                    "Target.createTarget",
+                    {"url": url},
+                )
+            except RuntimeError as exc:
+                self.failed.emit(f"Ошибка открытия вкладки {idx + 1}: {exc}")
+                return
+
+            self.progress.emit(idx + 1, total)
+            if idx < total - 1:
+                if not self._interruptible_sleep(self.gap_ms):
                     break
-                pyautogui.click(x, y)
-                self.progress.emit(idx + 1, total)
-                if idx < total - 1:
-                    if not self._interruptible_sleep(self.gap_ms):
-                        break
-        finally:
-            pyautogui.keyUp("ctrl")
 
         if not self._stop:
             self.finished_ok.emit()
